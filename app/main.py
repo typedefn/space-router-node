@@ -42,6 +42,7 @@ _HEARTBEAT_INTERVAL = 300  # 5 minutes
 _CERT_CHECK_INTERVAL = 86400  # 24 hours
 _PROBE_REQUEST_INTERVAL = 1800  # 30 minutes
 _HEARTBEAT_FAIL_THRESHOLD = 3
+_REWARD_CHECK_INTERVAL = 300 # 5 minutes
 
 def _wizard_env_file() -> str:
     """Canonical env file the first-run wizard persists into.
@@ -376,6 +377,53 @@ def _fetch_min_staking_amount() -> int:
         return 1
 
 
+def _fetch_reward_status(
+    ctx: _NodeContext,
+) -> str | None:
+    """
+    Fetches the staked balance and pending rewards for a given Creditcoin wallet.
+    
+    Returns:
+        str: A string containing (staked_balance, pending_rewards), 
+                                       or None if the request fails.
+    """
+    import httpx
+    try:
+        wallet_address = ctx.wallet_address
+        if not wallet_address:
+            return None
+        rpc_url = ctx.s.ESCROW_CHAIN_RPC 
+        contract_address = "0x5d07fEd750F77C2DB8e7D1c031c05E3A5d2bc9fA"
+        function_selector = "1683153d"
+        # We trust wallet_address is a string
+        clean_address = wallet_address.replace("0x", "").lower()
+        padded_address = clean_address.zfill(64)
+        data_payload = f"0x{function_selector}{padded_address}"
+        
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "eth_call",
+            "params": [{"to": contract_address, "data": data_payload}, "latest"],
+            "id": 1
+        }
+        with httpx.Client() as client:
+              response = client.post(rpc_url, json=payload)
+              response.raise_for_status()
+              response_data = response.json()
+          
+        # Parse the result
+        if "result" in response_data and response_data["result"] != "0x":
+            hex_result = response_data["result"][2:]
+              
+            if len(hex_result) >= 128:
+                staked_balance = int(hex_result[:64], 16) / (10 ** 18)
+                pending_rewards = int(hex_result[64:128], 16) / (10 ** 18)
+                combined_str_text = f"{staked_balance:.4f} / {pending_rewards:.4f}"
+                return combined_str_text
+    except (httpx.HTTPError, ValueError, KeyError) as e:
+        logger.error("reward-status check raised unexpectedly", exc_info=True)
+    return None
+
 def _fetch_wallet_staking_status() -> str | None:
     """Best-effort fetch of the operator's coord-side ``staking_status``.
 
@@ -564,6 +612,7 @@ class _NodeContext:
         # status fields like ``rpc_status`` without threading ``sm``
         # through every phase signature.
         self.sm: "NodeStateMachine | None" = None
+        self.reward_status: str = ""
 
 
 async def _phase_init(ctx: _NodeContext) -> None:
@@ -1164,6 +1213,25 @@ async def _version_check_loop(
             logger.debug("Scheduled version check failed", exc_info=True)
 
 
+async def _reward_check_loop(
+    ctx: _NodeContext,
+    sm: NodeStateMachine,
+    stop_event: asyncio.Event,
+) -> None:
+    """Periodic rewards earned and staked status checks while RUNNING."""
+    import time
+    last_probe_request = time.time()
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(), timeout=_REWARD_CHECK_INTERVAL,
+            )
+            break  # stop_event was set
+        except asyncio.TimeoutError:
+            pass  # interval elapsed, run checks
+
+        ctx.reward_status = _fetch_reward_status(ctx)
+
 async def _health_loop(
     ctx: _NodeContext,
     sm: NodeStateMachine,
@@ -1393,6 +1461,7 @@ async def _self_probe_loop(
                     health_status=status,
                     health_score=str(health_score),
                     staking_status=staking_status,
+                    reward_status=ctx.reward_status,
                 )
             continue
 
@@ -1464,6 +1533,7 @@ async def _self_probe_loop(
                 health_status=status,
                 health_score=str(health_score),
                 staking_status=staking_status,
+                reward_status=ctx.reward_status,
             )
 
         # Escalation: persistent offline despite probe attempts → force
@@ -1512,6 +1582,7 @@ async def _dashboard_loop(
             connections_active=activity.connections_active,
             last_health_check=activity.last_health_check or 0,
             health_status=activity.last_health_status or "—",
+            reward_status=ctx.reward_status or "",
         )
 
 
@@ -2070,6 +2141,7 @@ async def _run(
                         port=s.PUBLIC_PORT or s.NODE_PORT,
                         upnp=bool(ctx.upnp_endpoint),
                         version=__version__,
+                        reward_status=ctx.reward_status,
                     )
                     dashboard.start()
                 except Exception:
@@ -2104,6 +2176,9 @@ async def _run(
                     )
                 )
 
+            # Start rewards earned and claim status checks
+            reward_task = asyncio.create_task(_reward_check_loop(ctx, sm, stop_event))
+            
             # Start health monitoring
             health_task = asyncio.create_task(_health_loop(ctx, sm, stop_event))
 

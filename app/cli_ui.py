@@ -152,6 +152,7 @@ class StatusDashboard:
         self.uptime_start: float = time.time()
         self.errors: list[str] = []
         self.version: str = ""
+        self.reward_status: str = ""
 
         self._live: Live | None = None
         self._console = Console()
@@ -257,6 +258,7 @@ class StatusDashboard:
         table.add_row("Status", Text(state_text, style=state_style))
         table.add_row("Node ID", self.node_id[:16] + "..." if self.node_id else "—")
         table.add_row("Staking", self.staking_address[:16] + "..." if self.staking_address else "—")
+        table.add_row("Staked/Rewards", self.reward_status if self.reward_status else "—")
         table.add_row("Endpoint", f"{self.public_ip}:{self.port}" if self.public_ip else "—")
         table.add_row("Network", "UPnP" if self.upnp else "Tunnel / Manual")
         table.add_row("Uptime", self._uptime_str())
@@ -314,4 +316,5 @@ class StatusDashboard:
             return Text(f"● reachable ({ago}s ago)", style="green")
         elif result == "pending":
             return Text(f"● probe sent ({ago}s ago)", style="yellow")
-        return Text(f"● {result} ({ago}s ago)", style="red")
+        return Text(f"● {result} ({ago}s ago)", style="red") 
+
